@@ -772,9 +772,37 @@ above), so a table flagging only CDROM would list your USB stick as an ordinary
 install candidate.
 
 Write a serial into `spec.baremetal.systemDiskSerial`, add `dataDiskSerial` if
-you want a StorageClass, and run it again. A serial matching **no** disk is
+you want a StorageClass (or `userVolume`, below), and run it again. A serial matching **no** disk is
 refused the same way — that is the realistic failure, and Talos does not report
 it as one: it installs nowhere and the bring-up hangs.
+
+### A user volume the machine file declares
+
+`dataDiskSerial` and `ephemeralMaxSize` make tinq create the PVC volume. A
+machine whose volume tinq cannot describe (a TPM-sealed one, say) declares it
+in its own `configPatches` and names it:
+
+```yaml
+  baremetal:
+    maintenanceEndpoint: 192.168.1.50
+    systemDiskSerial: S1
+    userVolume: local          # a UserVolumeConfig one of the patches below declares
+  configPatches:
+    - |
+      apiVersion: v1alpha1
+      kind: UserVolumeConfig
+      name: local
+      ...
+```
+
+tinq then emits no volume of its own and roots the StorageClass where Talos
+mounts that one (`/var/mnt/local`). Without the field such a machine has a
+volume and **no StorageClass**: step 10 prints `storage skipped`, and a PVC
+stays Pending. The three fields are alternatives: two together are refused,
+and so is a `userVolume` that no patch declares, both from the file, before
+anything is dialled.
+
+*Generated and checked offline; **not yet run on a node**.*
 
 ### The other verbs refuse hardware
 

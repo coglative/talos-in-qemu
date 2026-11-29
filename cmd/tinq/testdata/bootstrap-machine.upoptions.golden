@@ -6,6 +6,7 @@
   "SystemDisk": {"Serial":"talos-system","WWID":"","DevPath":""}
   "DataDiskSerial": "talos-data"
   "EphemeralMaxSize": ""
+  "UserVolume": ""
   "InstallerImage": ""
   "TalosVersion": ""
   "VersionSource": "talos-v1.13.7-amd64.iso (ISO volume id)"

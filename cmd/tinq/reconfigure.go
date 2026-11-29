@@ -107,6 +107,7 @@ func reconfigureOptions(d *hvf, m *unstructured.Unstructured) (cluster.Reconfigu
 		}
 		opts.DataDiskSerial = str(spec["dataDiskSerial"], "")
 		opts.EphemeralMaxSize = str(spec["ephemeralMaxSize"], "")
+		opts.UserVolume = str(spec["userVolume"], "")
 		opts.ConsoleArg = str(spec["consoleArg"], "")
 		opts.Network = network
 
@@ -157,6 +158,12 @@ func reconfigureOptions(d *hvf, m *unstructured.Unstructured) (cluster.Reconfigu
 	}
 
 	opts.ConfigPatches = patches
+
+	// The same refusal adopt makes, from the same file: a reconfigure must not
+	// regenerate a config for a machine whose named volume no patch declares.
+	if err := cluster.CheckStorage(opts.DataDiskSerial, opts.EphemeralMaxSize, opts.UserVolume, patches); err != nil {
+		return cluster.ReconfigureOptions{}, err
+	}
 
 	return opts, nil
 }

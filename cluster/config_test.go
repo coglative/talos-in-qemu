@@ -748,6 +748,99 @@ func TestGenerateConfigOmitsUserVolumeWithoutDataDisk(t *testing.T) {
 	}
 }
 
+// The machine's own patch IS the volume: tinq emits none beside it. Two would
+// compete for one disk, and one of them would be unencrypted on a node whose
+// patch seals its volume to the TPM.
+func TestGenerateConfigEmitsNoVolumeOfItsOwnForADeclaredUserVolume(t *testing.T) {
+	in := testInput()
+	in.DataDiskSerial = ""
+	in.UserVolume = "local"
+	in.ConfigPatches = []string{declaredVolumePatch}
+
+	cp := mustGenerate(t, in).ControlPlane
+
+	if n := strings.Count(string(cp), "kind: UserVolumeConfig"); n != 1 {
+		t.Fatalf("the config holds %d user volumes, want the machine's one\n%s", n, redact(string(cp)))
+	}
+
+	vol, _ := docOfKindT(t, cp, "UserVolumeConfig")
+	if !strings.Contains(vol, "name: local\n") || strings.Contains(vol, userVolumeName) {
+		t.Errorf("the one user volume is not the machine's own `local`\n%s", redact(vol))
+	}
+}
+
+func TestCheckStorageAllowsOneAnswerAndADeclaredVolume(t *testing.T) {
+	twoDocuments := "apiVersion: v1alpha1\nkind: SysctlConfig\nparams: {}\n---\n" + declaredVolumePatch
+
+	for name, tc := range map[string]struct {
+		data, ephemeral, volume string
+		patches                 []string
+	}{
+		"nothing":                 {},
+		"a data disk":             {data: "S2"},
+		"an EPHEMERAL cap":        {ephemeral: "120GB"},
+		"a declared volume":       {volume: "local", patches: []string{declaredVolumePatch}},
+		"declared in a later doc": {volume: "local", patches: []string{"machine: {}\n", twoDocuments}},
+		"a patch with no volume":  {data: "S2", patches: []string{"machine: {}\n"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := CheckStorage(tc.data, tc.ephemeral, tc.volume, tc.patches); err != nil {
+				t.Errorf("refused: %v", err)
+			}
+		})
+	}
+}
+
+func TestCheckStorageRefusesTwoAnswersOrAVolumeNobodyDeclares(t *testing.T) {
+	for name, tc := range map[string]struct {
+		data, ephemeral, volume string
+		patches                 []string
+		wants                   []string
+	}{
+		"a data disk and a cap": {data: "S2", ephemeral: "120GB",
+			wants: []string{"MORE THAN ONE place", "dataDiskSerial", "ephemeralMaxSize"}},
+		"a data disk and a volume": {data: "S2", volume: "local", patches: []string{declaredVolumePatch},
+			wants: []string{"MORE THAN ONE place", "userVolume"}},
+		"a cap and a volume": {ephemeral: "120GB", volume: "local", patches: []string{declaredVolumePatch},
+			wants: []string{"MORE THAN ONE place", "userVolume"}},
+		// The typo: the StorageClass would be rooted at a directory on EPHEMERAL.
+		"a name no patch declares": {volume: "locl", patches: []string{declaredVolumePatch},
+			wants: []string{`userVolume "locl"`, "its config patches declare local", "does not create a volume"}},
+		"no patch at all": {volume: "local",
+			wants: []string{"none of its config patches declares a UserVolumeConfig"}},
+		"a JSON6902 patch declares nothing": {volume: "local", patches: []string{`[{"op": "add", "path": "/machine/x", "value": 1}]`},
+			wants: []string{"none of its config patches declares"}},
+		"a name that leaves the mount point": {volume: "../etc", patches: []string{declaredVolumePatch},
+			wants: []string{"is not a user volume name"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := CheckStorage(tc.data, tc.ephemeral, tc.volume, tc.patches)
+			if err == nil {
+				t.Fatal("accepted")
+			}
+
+			for _, want := range tc.wants {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the refusal does not say %q: %v", want, err)
+				}
+			}
+		})
+	}
+}
+
+// GenerateConfig makes the same refusal itself: it is where every config comes
+// from, so a caller that forgot the check still gets no config whose
+// StorageClass would point at a volume nobody declared.
+func TestGenerateConfigRefusesAUserVolumeNoPatchDeclares(t *testing.T) {
+	in := testInput()
+	in.DataDiskSerial = ""
+	in.UserVolume = "local"
+
+	if _, err := GenerateConfig(in); err == nil || !strings.Contains(err.Error(), "does not declare") {
+		t.Fatalf("generated a config naming a user volume no patch declares: %v", err)
+	}
+}
+
 func TestGenerateConfigRefusesAnImageNewerThanTheGenerator(t *testing.T) {
 	in := testInput()
 	in.TalosVersion = "v1.99.0"

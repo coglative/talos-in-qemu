@@ -44,6 +44,7 @@ type ReconfigureOptions struct {
 	SystemDisk       DiskRef
 	DataDiskSerial   string
 	EphemeralMaxSize string
+	UserVolume       string
 	ConsoleArg       string
 	DisableKexec     bool
 	Network          *Network
@@ -174,6 +175,7 @@ func reconfigureInput(opts ReconfigureOptions, version string, secretsBundle []b
 		SystemDisk:           opts.SystemDisk,
 		DataDiskSerial:       opts.DataDiskSerial,
 		EphemeralMaxSize:     opts.EphemeralMaxSize,
+		UserVolume:           opts.UserVolume,
 		DisableKexec:         opts.DisableKexec,
 		Network:              opts.Network,
 		ClusterNetwork:       opts.ClusterNetwork,

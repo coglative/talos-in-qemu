@@ -414,9 +414,33 @@ func TestAdoptRefusesTwoPlacesForPVCs(t *testing.T) {
     ephemeralMaxSize: 120GB
 `)
 
-	for _, want := range []string{"TWO places", "dataDiskSerial", "ephemeralMaxSize"} {
+	for _, want := range []string{"MORE THAN ONE place", "dataDiskSerial", "ephemeralMaxSize"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("the refusal does not mention %q: %v", want, err)
+		}
+	}
+}
+
+// userVolume is the third answer to the same question, read from the same
+// block, and refused from the FILE like the other two: beside either of them,
+// and when no config patch of the machine declares a volume of that name.
+func TestAdoptRefusesAUserVolumeBesideAnotherAnswerOrThatNoPatchDeclares(t *testing.T) {
+	err := adoptRefusalFromTheFile(t, `    maintenanceEndpoint: 192.168.1.50
+    systemDiskSerial: S1
+    dataDiskSerial: S2
+    userVolume: local
+`)
+	if !strings.Contains(err.Error(), "MORE THAN ONE place") || !strings.Contains(err.Error(), "userVolume") {
+		t.Errorf("a data disk beside a named user volume was not refused as two answers: %v", err)
+	}
+
+	err = adoptRefusalFromTheFile(t, `    maintenanceEndpoint: 192.168.1.50
+    systemDiskSerial: S1
+    userVolume: local
+`)
+	for _, want := range []string{`userVolume "local"`, "none of its config patches declares a UserVolumeConfig"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not say %q: %v", want, err)
 		}
 	}
 }
@@ -917,5 +941,60 @@ spec:
 	if join != nil {
 		t.Error("a machine with no joins field resolved a cluster to join\n" +
 			"  reason: nil is what keeps every existing manifest creating its own cluster")
+	}
+}
+
+// A reconfigure regenerates the config from the SAME file, so it reads the
+// named user volume the same way adopt does: carried through when a config
+// patch declares it, refused when none does.
+func TestReconfigureReadsTheNamedUserVolumeAsAdoptDoes(t *testing.T) {
+	machine := func(patch string) *unstructured.Unstructured {
+		t.Helper()
+
+		path := filepath.Join(t.TempDir(), "machine.yaml")
+		if err := os.WriteFile(path, []byte(`apiVersion: machine.hvf.fleet.io/v1alpha1
+kind: TalosMachine
+metadata: {name: bm0, namespace: default}
+spec:
+  site: lab
+  role: talos-cp
+  baremetal:
+    maintenanceEndpoint: 192.168.1.50
+    systemDiskSerial: S1
+    userVolume: local
+`+patch), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		m, err := readMachine(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return m
+	}
+
+	opts, err := reconfigureOptions(&hvf{stateRoot: t.TempDir()}, machine(`  configPatches:
+    - |
+      apiVersion: v1alpha1
+      kind: UserVolumeConfig
+      name: local
+      provisioning:
+        diskSelector:
+          match: system_disk
+        minSize: 1GiB
+`))
+	if err != nil {
+		t.Fatalf("a named user volume that a patch declares was refused: %v", err)
+	}
+
+	if opts.UserVolume != "local" || opts.DataDiskSerial != "" || opts.EphemeralMaxSize != "" {
+		t.Errorf("reconfigure read UserVolume %q, DataDiskSerial %q, EphemeralMaxSize %q; want the named volume alone",
+			opts.UserVolume, opts.DataDiskSerial, opts.EphemeralMaxSize)
+	}
+
+	if _, err := reconfigureOptions(&hvf{stateRoot: t.TempDir()}, machine("")); err == nil ||
+		!strings.Contains(err.Error(), "none of its config patches declares a UserVolumeConfig") {
+		t.Errorf("a named user volume that no patch declares was not refused: %v", err)
 	}
 }
