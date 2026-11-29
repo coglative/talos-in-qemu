@@ -116,6 +116,11 @@ type UpOptions struct {
 	// both is refused by the caller that reads them from a manifest, before
 	// anything is dialled.
 	EphemeralMaxSize string
+	// UserVolume names a UserVolumeConfig this machine's own ConfigPatches
+	// declare: PVCs live on it, tinq emits no volume, and step 10 roots the
+	// StorageClass at its mount point. The third answer beside the two above,
+	// and refused together with either. See ConfigInput.UserVolume.
+	UserVolume string
 	// InstallerImage overrides the version-pinned installer image. Empty keeps
 	// the default. See ConfigInput.InstallerImage.
 	InstallerImage string
@@ -213,8 +218,8 @@ type UpOptions struct {
 }
 
 // hasUserVolume reports whether this machine gets a PVC volume at all, by
-// EITHER route: a dedicated data disk, or a slice carved out of the system
-// disk.
+// ANY route: a dedicated data disk, a slice carved out of the system disk, or
+// a volume the machine's own config patch declares.
 //
 // IT IS ONE METHOD BECAUSE STORAGE HAS TWO HALVES that must never disagree —
 // step 6 emits the user volume, step 10 installs the StorageClass that provisions
@@ -223,7 +228,18 @@ type UpOptions struct {
 // simply read it; with two there has to be one place that decides, and this is
 // it. Do not inline the `||`.
 func (o UpOptions) hasUserVolume() bool {
-	return o.DataDiskSerial != "" || o.EphemeralMaxSize != ""
+	return o.DataDiskSerial != "" || o.EphemeralMaxSize != "" || o.UserVolume != ""
+}
+
+// storageVolume is the user volume the StorageClass provisions into: the
+// machine's own when it declares one, tinq's otherwise. ONE place, read by
+// step 6's transcript and step 10's install, so they cannot name two volumes.
+func (o UpOptions) storageVolume() string {
+	if o.UserVolume != "" {
+		return o.UserVolume
+	}
+
+	return userVolumeName
 }
 
 // upHooks is the seam that makes the transcript testable without booting
@@ -238,7 +254,7 @@ type upHooks struct {
 	bootstrap          func(ctx context.Context, talosconfig []byte, endpoint string) error
 	kubeconfig         func(ctx context.Context, talosconfig []byte, endpoint string) ([]byte, error)
 	waitNodeReady      func(ctx context.Context, kubeconfig []byte, timeout time.Duration) error
-	installStorage     func(ctx context.Context, kubeconfig []byte) error
+	installStorage     func(ctx context.Context, kubeconfig []byte, volume string) error
 }
 
 func realHooks() *upHooks {
@@ -648,19 +664,25 @@ func Up(ctx context.Context, opts UpOptions) error {
 	// error. Silence here means the first sign of it is a Pending PVC an hour
 	// later.
 	if !opts.hasUserVolume() {
-		p.step("storage", "skipped (no dataDisk and no ephemeralMaxSize)")
-		p.detail("neither a data disk nor an EPHEMERAL cap means no user volume and no")
+		p.step("storage", "skipped (no dataDisk, no ephemeralMaxSize and no userVolume)")
+		p.detail("no data disk, no EPHEMERAL cap and no named user volume means no")
 		p.detail("StorageClass, so a PVC with no storageClassName stays Pending forever.")
 		p.detail("If you meant to have one, check the unit: `dataDisk: 40` is not a size and")
-		p.detail("reads as unset, `dataDisk: 40Gi` is.")
+		p.detail("reads as unset, `dataDisk: 40Gi` is. A machine whose own config patch")
+		p.detail("declares a UserVolumeConfig names it in spec.baremetal.userVolume.")
 	} else {
-		if err := hooks.installStorage(ctx, kubeconfig); err != nil {
+		if err := hooks.installStorage(ctx, kubeconfig, opts.storageVolume()); err != nil {
 			return fail(err)
 		}
 
 		p.step("storage", "local-path-provisioner %s, default StorageClass", LocalPathVersion)
-		p.detail("root %s", mountPath)
+		p.detail("root %s", MountPath(opts.storageVolume()))
 		p.detail("  Talos's root filesystem is read-only, so upstream's /opt path cannot work")
+
+		if opts.UserVolume != "" {
+			p.detail("  user volume %s is this machine's own: a config patch declares it", opts.UserVolume)
+		}
+
 		p.detail("namespace local-path-storage labelled privileged")
 	}
 
@@ -715,6 +737,7 @@ func configure(ctx context.Context, hooks *upHooks, opts UpOptions, p *printer, 
 		SystemDisk:        opts.SystemDisk,
 		DataDiskSerial:    opts.DataDiskSerial,
 		EphemeralMaxSize:  opts.EphemeralMaxSize,
+		UserVolume:        opts.UserVolume,
 		InstallerImage:    opts.InstallerImage,
 		// WHETHER kexec is disabled is the CALLER's decision, and the reason
 		// is that it is a fact about the host rather than about the node: the
@@ -828,6 +851,10 @@ func configure(ctx context.Context, hooks *upHooks, opts UpOptions, p *printer, 
 	case opts.DataDiskSerial != "":
 		p.detail("userVolume: %s on serial %s", userVolumeName, opts.DataDiskSerial)
 		p.detail("  PVCs get their own disk, so a runaway one cannot wedge etcd on EPHEMERAL")
+
+	case opts.UserVolume != "":
+		p.detail("userVolume: %s, declared by this machine's own config patch", opts.UserVolume)
+		p.detail("  tinq emits no volume for it; the StorageClass is rooted at %s", MountPath(opts.UserVolume))
 
 	case opts.EphemeralMaxSize != "":
 		p.detail("EPHEMERAL: capped at %s on the system disk", opts.EphemeralMaxSize)

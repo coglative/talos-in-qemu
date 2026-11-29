@@ -451,14 +451,12 @@ func adoptMachine(ctx context.Context, d *hvf, path string) error {
 	// own; an EPHEMERAL cap puts them on a slice of the system disk. Silently
 	// preferring one would install a layout the operator did not ask for onto
 	// a disk they cannot un-overwrite.
-	if dataSerial != "" && ephemeralMaxSize != "" {
-		return fmt.Errorf("spec.baremetal names TWO places for PVCs to live: dataDiskSerial %q and "+
-			"ephemeralMaxSize %q\n\n"+
-			"  dataDiskSerial gives PVCs a disk of their own — separate device, separate I/O,\n"+
-			"  and it survives the system disk dying.\n\n"+
-			"  ephemeralMaxSize carves the SYSTEM disk in two instead. Use it only when there\n"+
-			"  is no second disk to give.\n\n"+
-			"  delete whichever one you did not mean", dataSerial, ephemeralMaxSize)
+	userVolume := str(spec["userVolume"], "")
+
+	// From the FILE, before anything is dialled: at most one answer to "where do
+	// PVCs live", and a named volume that a config patch really declares.
+	if err := cluster.CheckStorage(dataSerial, ephemeralMaxSize, userVolume, patches); err != nil {
+		return err
 	}
 
 	dir := d.dir(m)
@@ -561,6 +559,7 @@ func adoptMachine(ctx context.Context, d *hvf, path string) error {
 		SystemDisk:       systemDisk,
 		DataDiskSerial:   dataSerial,
 		EphemeralMaxSize: ephemeralMaxSize,
+		UserVolume:       userVolume,
 		TalosVersion:     version,
 		// A TOP-LEVEL spec field, not a baremetal one: which Kubernetes a node
 		// runs is a property of the cluster it belongs to, not of the substrate

@@ -52,16 +52,22 @@ var localPathManifest []byte
 // buried in a pod that has already been garbage collected.
 const upstreamRootPath = "/opt/local-path-provisioner"
 
-// mountPath is where PVCs actually go, and it is DERIVED rather than written
-// out: constants.UserVolumeMountPoint is where Talos mounts user volumes, and
-// userVolumeName is the volume cluster/config.go asks Talos to create on the
-// data disk. Spelling "/var/mnt/local-path-provisioner" here instead would
-// compile, read correctly, and stop being true the moment either side is
-// renamed — after which PVCs land on the EPHEMERAL partition beside etcd and
-// the dedicated data disk sits empty, with nothing failing to say so.
+// MountPath is where PVCs actually go for a user volume of this name, and it is
+// DERIVED rather than written out: constants.UserVolumeMountPoint is where
+// Talos mounts user volumes. Spelling "/var/mnt/local-path-provisioner" here
+// instead would compile, read correctly, and stop being true the moment either
+// side is renamed — after which PVCs land on the EPHEMERAL partition beside
+// etcd and the volume sits empty, with nothing failing to say so.
 // TestMountPathIsWhereTalosMountsTheGeneratedUserVolume checks the agreement
 // against a generated config rather than against this comment.
-const mountPath = constants.UserVolumeMountPoint + "/" + userVolumeName
+//
+// THE NAME IS AN ARGUMENT, not the constant it used to be: the volume is
+// tinq's own (userVolumeName) when tinq creates it, and the machine's own when
+// a config patch declares it (UpOptions.UserVolume). One function, so the
+// provisioner's root and the volume Talos mounts cannot name different places.
+func MountPath(volume string) string {
+	return constants.UserVolumeMountPoint + "/" + volume
+}
 
 // fieldManager identifies this tool's server-side apply. Any value works; a
 // stable one means a second run updates the fields the first run owned instead
@@ -69,7 +75,7 @@ const mountPath = constants.UserVolumeMountPoint + "/" + userVolumeName
 const fieldManager = "tinq"
 
 // render applies the one patch that is not in the vendored file: upstream's
-// root path becomes the Talos user volume's mount point.
+// root path becomes the mount point of the Talos user volume `volume`.
 //
 // It is a text substitution, so it can silently do NOTHING — an upstream bump
 // that moves or renames that path would leave the manifest unpatched, install
@@ -77,7 +83,9 @@ const fieldManager = "tinq"
 // count, and hence exactly one: two occurrences means upstream grew a second
 // site whose meaning nobody has looked at, and patching both by reflex is a
 // guess.
-func render(manifest []byte) ([]byte, error) {
+func render(manifest []byte, volume string) ([]byte, error) {
+	mountPath := MountPath(volume)
+
 	if n := bytes.Count(manifest, []byte(upstreamRootPath)); n != 1 {
 		return nil, fmt.Errorf("the local-path-provisioner manifest names %s %d times, want exactly 1\n\n"+
 			"That path is upstream's, and it is on Talos's READ-ONLY root filesystem. It is rewritten to %s,\n"+
@@ -93,15 +101,15 @@ func render(manifest []byte) ([]byte, error) {
 // manifestObjects is the embedded manifest, patched and parsed. It is a pure
 // artifact: no cluster, no network, no filesystem, which is why almost all of
 // this file's behaviour is testable before a VM exists.
-func manifestObjects() ([]*unstructured.Unstructured, error) {
-	return objectsIn(localPathManifest)
+func manifestObjects(volume string) ([]*unstructured.Unstructured, error) {
+	return objectsIn(localPathManifest, volume)
 }
 
 // objectsIn is manifestObjects with the bytes supplied, which is what makes the
 // failure paths reachable from a test: the embedded manifest is correct by
 // construction, so nothing below can be exercised through manifestObjects.
-func objectsIn(manifest []byte) ([]*unstructured.Unstructured, error) {
-	rendered, err := render(manifest)
+func objectsIn(manifest []byte, volume string) ([]*unstructured.Unstructured, error) {
+	rendered, err := render(manifest, volume)
 	if err != nil {
 		return nil, err
 	}
@@ -230,12 +238,15 @@ func apply(ctx context.Context, dyn dynamic.Interface, mapper meta.RESTMapper,
 // It needs no kubectl, kustomize or helm on the host: the manifest is embedded
 // and applied through client-go.
 //
+// volume is the Talos user volume PVCs are provisioned into: its mount point
+// becomes the provisioner's root. See MountPath.
+//
 // kubeconfig is SECRET — a CA and a client key — and is neither logged nor
 // placed in an error; see errSecretParse.
-func InstallStorage(ctx context.Context, kubeconfig []byte) error {
+func InstallStorage(ctx context.Context, kubeconfig []byte, volume string) error {
 	// First, because it is the only step that costs nothing and the only one
 	// whose failure is entirely this repository's fault.
-	objs, err := manifestObjects()
+	objs, err := manifestObjects(volume)
 	if err != nil {
 		return err
 	}

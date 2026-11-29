@@ -66,6 +66,8 @@ type recorder struct {
 
 	called []string
 	input  ConfigInput
+	// storageVolume is the user volume step 10 rooted the StorageClass at.
+	storageVolume string
 	// payload is the secret artifact each operation was handed. All four are
 	// []byte and every hook takes one, so a swap COMPILES — and applying the
 	// talosconfig to a node in maintenance mode, or installing storage with
@@ -175,7 +177,9 @@ func (r *recorder) hooks() *upHooks {
 		waitNodeReadyAt: func(_ context.Context, kubeconfig []byte, addr string, _ time.Duration) error {
 			return r.at("waitNodeReadyAt", addr, kubeconfig)
 		},
-		installStorage: func(_ context.Context, kubeconfig []byte) error {
+		installStorage: func(_ context.Context, kubeconfig []byte, volume string) error {
+			r.storageVolume = volume
+
 			return r.call("installStorage", kubeconfig)
 		},
 	}
@@ -463,7 +467,7 @@ func TestUpAnnouncesStorageWasSkippedWithoutADataDisk(t *testing.T) {
 
 	wants(t, transcript,
 		"[10/10] storage",
-		"skipped (no dataDisk and no ephemeralMaxSize)",
+		"skipped (no dataDisk, no ephemeralMaxSize and no userVolume)",
 	)
 
 	if f.rec.did("installStorage") {
@@ -594,6 +598,62 @@ func TestUpPrintsTheExportLinesAndTheHardenedDefaults(t *testing.T) {
 		// storage state, including that PVCs do not survive teardown
 		"does not survive",
 	)
+}
+
+// A MACHINE THAT DECLARES ITS OWN USER VOLUME GETS THE STORAGE CLASS, rooted at
+// that volume. Before UserOptions.UserVolume such a machine printed "storage
+// skipped": the provisioner was installed only for a volume tinq created, so a
+// node whose patch described its own (TPM-sealed, say) had a volume and no
+// StorageClass, and every PVC naming local-path stayed Pending.
+func TestUpInstallsStorageOnAUserVolumeTheMachineDeclares(t *testing.T) {
+	f := newFixture(t)
+	f.opts.DataDiskSerial = ""
+	f.opts.UserVolume = "local"
+
+	transcript := f.mustRun(t)
+
+	wants(t, transcript,
+		"userVolume: local, declared by this machine's own config patch",
+		"[10/10] storage",
+		"local-path-provisioner "+LocalPathVersion+", default StorageClass",
+		"root "+MountPath("local"),
+		"user volume local is this machine's own: a config patch declares it",
+	)
+
+	if strings.Contains(transcript, "skipped (no dataDisk") {
+		t.Errorf("storage was skipped for a machine that names its own user volume\n%s", redact(transcript))
+	}
+
+	if !f.rec.did("installStorage") || f.rec.storageVolume != "local" {
+		t.Errorf("the StorageClass was rooted at volume %q (installed: %v), want local\n"+
+			"  reason: rooted at tinq's own volume name, PVCs land where this machine has no volume",
+			f.rec.storageVolume, f.rec.did("installStorage"))
+	}
+
+	// The two halves of storage must not disagree: the config names the same
+	// volume, and tinq creates none of its own.
+	if f.rec.input.UserVolume != "local" || f.rec.input.DataDiskSerial != "" || f.rec.input.EphemeralMaxSize != "" {
+		t.Errorf("the config was generated for UserVolume %q, DataDiskSerial %q, EphemeralMaxSize %q",
+			f.rec.input.UserVolume, f.rec.input.DataDiskSerial, f.rec.input.EphemeralMaxSize)
+	}
+}
+
+// tinq's own volume is still what the StorageClass is rooted at when tinq
+// creates it: the name is an argument now, and this is its default.
+func TestUpRootsStorageAtItsOwnVolumeWhenItCreatesOne(t *testing.T) {
+	f := newFixture(t)
+
+	transcript := f.mustRun(t)
+
+	wants(t, transcript, "root "+MountPath(userVolumeName))
+
+	if f.rec.storageVolume != userVolumeName {
+		t.Errorf("the StorageClass was rooted at volume %q, want %q", f.rec.storageVolume, userVolumeName)
+	}
+
+	if strings.Contains(transcript, "is this machine's own") {
+		t.Errorf("the transcript calls tinq's volume the machine's own\n%s", redact(transcript))
+	}
 }
 
 // The storage note has to tell the truth in BOTH shapes, or it is worse than

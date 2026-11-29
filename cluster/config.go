@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -159,6 +160,13 @@ type ConfigInput struct {
 	// on a running node, so a value that turns out wrong costs a wipe and a
 	// reinstall — which is why it is an explicit field and not a default.
 	EphemeralMaxSize string
+	// UserVolume names a UserVolumeConfig that this machine's OWN ConfigPatches
+	// declare — the third answer to "where do PVCs live", for a machine whose
+	// volume this generator cannot describe (a TPM-sealed one, say). Nothing
+	// is emitted for it: the patch is the volume. GenerateConfig refuses a
+	// name no patch declares, because the provisioner would then be rooted at
+	// a mount point Talos never creates. See CheckStorage.
+	UserVolume string
 	// InstallerImage overrides the installer image, which is otherwise pinned
 	// to the ISO's own version. Empty keeps that default.
 	//
@@ -253,6 +261,101 @@ type Generated struct {
 	Secrets      []byte
 }
 
+// userVolumeNameShape is what a user volume may be called here: it becomes a
+// directory name under Talos's user volume mount point, so nothing that could
+// leave that directory is a name.
+var userVolumeNameShape = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,32}[a-z0-9])?$`)
+
+// CheckStorage refuses a machine that gives two answers to "where do PVCs
+// live", or names a user volume that none of its config patches declares.
+//
+// THREE ANSWERS, ONE AT MOST. dataDiskSerial and ephemeralMaxSize make tinq
+// create the volume; userVolume says the machine's own patch already does.
+// Two of them together would be two volumes competing for one job, and the
+// provisioner can be rooted at only one.
+//
+// A NAMED VOLUME MUST BE DECLARED, and this is the typo guard the announced
+// skip in step 10 is for the other two: `userVolume: locl` beside a patch
+// that declares `local` would install a StorageClass rooted at a directory on
+// EPHEMERAL, beside etcd, and every PVC would bind and land there with nothing
+// failing to say so.
+func CheckStorage(dataDiskSerial, ephemeralMaxSize, userVolume string, patches []string) error {
+	set := 0
+
+	for _, v := range []string{dataDiskSerial, ephemeralMaxSize, userVolume} {
+		if v != "" {
+			set++
+		}
+	}
+
+	if set > 1 {
+		return fmt.Errorf("this machine names MORE THAN ONE place for PVCs to live: dataDiskSerial %q, "+
+			"ephemeralMaxSize %q, userVolume %q\n\n"+
+			"  dataDiskSerial gives PVCs a disk of their own, and tinq creates the volume on it.\n"+
+			"  ephemeralMaxSize carves the SYSTEM disk in two, and tinq creates the volume in the rest.\n"+
+			"  userVolume names a volume this machine's own config patch declares; tinq creates none.\n\n"+
+			"  keep the one you meant", dataDiskSerial, ephemeralMaxSize, userVolume)
+	}
+
+	if userVolume == "" {
+		return nil
+	}
+
+	if !userVolumeNameShape.MatchString(userVolume) {
+		return fmt.Errorf("userVolume %q is not a user volume name: lower-case letters, digits and "+
+			"hyphens, at most 34 characters (it becomes a directory under %s)",
+			userVolume, constants.UserVolumeMountPoint)
+	}
+
+	declared := declaredUserVolumes(patches)
+	for _, name := range declared {
+		if name == userVolume {
+			return nil
+		}
+	}
+
+	found := "none of its config patches declares a UserVolumeConfig"
+	if len(declared) > 0 {
+		found = "its config patches declare " + strings.Join(declared, ", ")
+	}
+
+	return fmt.Errorf("userVolume %q names a user volume this machine does not declare: %s\n\n"+
+		"  userVolume does not create a volume. It names one that a config patch of this\n"+
+		"  machine declares, so the StorageClass can be rooted where Talos mounts it:\n\n"+
+		"    configPatches:\n      - |\n        apiVersion: v1alpha1\n        kind: UserVolumeConfig\n"+
+		"        name: %s\n        ...\n\n"+
+		"  rooted at a volume that does not exist, every PVC would land on EPHEMERAL beside etcd",
+		userVolume, found, userVolume)
+}
+
+// declaredUserVolumes lists the UserVolumeConfig names in a machine's config
+// patches, in order. A patch that is not YAML documents (a JSON6902 list)
+// declares none; one that does not parse is machinery's to refuse, later.
+func declaredUserVolumes(patches []string) []string {
+	var names []string
+
+	for _, patch := range patches {
+		decoder := yaml.NewDecoder(strings.NewReader(patch))
+
+		for {
+			var meta struct {
+				Kind string `yaml:"kind"`
+				Name string `yaml:"name"`
+			}
+
+			if decoder.Decode(&meta) != nil {
+				break
+			}
+
+			if meta.Kind == "UserVolumeConfig" && meta.Name != "" {
+				names = append(names, meta.Name)
+			}
+		}
+	}
+
+	return names
+}
+
 // userVolumeName fixes the mount point at /var/mnt/local-path-provisioner,
 // which is the root path local-path-provisioner is patched to use. Talos's root
 // filesystem is read-only, so the manifest's stock /opt path cannot work; the
@@ -305,6 +408,16 @@ func GenerateConfig(in ConfigInput) (*Generated, error) {
 	// the pin below exists to override.
 	if version == "" {
 		return nil, errUnknownTalosVersion()
+	}
+
+	// The refusal the callers make from the manifest before they dial
+	// anything, made again here for a NAMED volume because this is the
+	// function every config comes out of: a caller that forgot it must not get
+	// a config whose StorageClass points at a volume nobody declared.
+	if in.UserVolume != "" {
+		if err := CheckStorage(in.DataDiskSerial, in.EphemeralMaxSize, in.UserVolume, in.ConfigPatches); err != nil {
+			return nil, err
+		}
 	}
 
 	// Refused here rather than at the handshake. An empty SAN list produces a
@@ -822,6 +935,11 @@ func volumeDocuments(in ConfigInput) ([]coreconfig.Document, error) {
 	// A DEDICATED DATA DISK. The user volume is selected by that disk's serial
 	// for the same reason the install disk is selected by identity.
 	// `!system_disk` is not enough: the boot ISO is a virtio-blk device too.
+	case in.UserVolume != "":
+		// The machine's own patch IS the volume. Emitting one here as well
+		// would be a second volume, and a duplicate document if the names met.
+		return nil, nil
+
 	case in.DataDiskSerial != "":
 		volume, err := userVolume(fmt.Sprintf("disk.serial == %q", in.DataDiskSerial))
 		if err != nil {

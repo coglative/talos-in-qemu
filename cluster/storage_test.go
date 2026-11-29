@@ -27,7 +27,7 @@ import (
 func manifestObjectsOrFail(t *testing.T) []*unstructured.Unstructured {
 	t.Helper()
 
-	objs, err := manifestObjects()
+	objs, err := manifestObjects(userVolumeName)
 	if err != nil {
 		t.Fatalf("manifestObjects: %v", err)
 	}
@@ -105,10 +105,10 @@ func TestManifestProvisionsUnderTheTalosMountPath(t *testing.T) {
 		t.Fatalf("config.json has %d nodePathMap entries, want 1\n%s", len(cfg.NodePathMap), raw)
 	}
 
-	if got := cfg.NodePathMap[0].Paths; len(got) != 1 || got[0] != mountPath {
+	if got := cfg.NodePathMap[0].Paths; len(got) != 1 || got[0] != MountPath(userVolumeName) {
 		t.Errorf("provisioner root path = %v, want [%s]\n"+
 			"  reason: Talos mounts / read-only; a PVC under a non-writable root stays Pending with nothing naming the cause",
-			got, mountPath)
+			got, MountPath(userVolumeName))
 	}
 }
 
@@ -132,7 +132,7 @@ func TestManifestMentionsUpstreamsRootPathNowhere(t *testing.T) {
 }
 
 // The agreement that patch 1 depends on, checked against the OTHER file rather
-// than against a literal repeated here: mountPath must be where Talos actually
+// than against a literal repeated here: MountPath must be where Talos actually
 // mounts the user volume cluster/config.go asks for. Whichever side is renamed,
 // this fails.
 func TestMountPathIsWhereTalosMountsTheGeneratedUserVolume(t *testing.T) {
@@ -153,11 +153,11 @@ func TestMountPathIsWhereTalosMountsTheGeneratedUserVolume(t *testing.T) {
 		t.Fatalf("the generated config has %d user volumes %v, want 1", len(volumes), volumes)
 	}
 
-	if want := constants.UserVolumeMountPoint + "/" + volumes[0]; mountPath != want {
-		t.Errorf("mountPath = %q, but Talos mounts the generated user volume at %q\n"+
+	if want := constants.UserVolumeMountPoint + "/" + volumes[0]; MountPath(userVolumeName) != want {
+		t.Errorf("MountPath(userVolumeName) = %q, but Talos mounts the generated user volume at %q\n"+
 			"  reason: the provisioner would write to a directory on EPHEMERAL, not on the data disk, "+
 			"and the disk would sit empty while PVCs filled the partition holding etcd",
-			mountPath, want)
+			MountPath(userVolumeName), want)
 	}
 }
 
@@ -258,7 +258,7 @@ var imageLine = regexp.MustCompile(`(?m)^\s*image:\s*(\S+)\s*$`)
 // every PVC directory. So the tag is PARSED and required to exist, not
 // searched for.
 func TestManifestPinsEveryImageByTag(t *testing.T) {
-	rendered, err := render(localPathManifest)
+	rendered, err := render(localPathManifest, userVolumeName)
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -304,7 +304,7 @@ func TestRenderRefusesAManifestThatDoesNotCarryUpstreamsPath(t *testing.T) {
 		{"two occurrences", "a: " + upstreamRootPath + "\nb: " + upstreamRootPath + "\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := render([]byte(tc.in)); err == nil {
+			if _, err := render([]byte(tc.in), userVolumeName); err == nil {
 				t.Errorf("render accepted a manifest with the wrong number of occurrences\n" +
 					"  reason: the patch is a text substitution; if it silently no-ops the cluster gets upstream's read-only path")
 			}
@@ -313,12 +313,12 @@ func TestRenderRefusesAManifestThatDoesNotCarryUpstreamsPath(t *testing.T) {
 }
 
 func TestRenderRewritesUpstreamsPath(t *testing.T) {
-	out, err := render([]byte("paths: [\"" + upstreamRootPath + "\"]\n"))
+	out, err := render([]byte("paths: [\""+upstreamRootPath+"\"]\n"), userVolumeName)
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
 
-	if got, want := string(out), "paths: [\""+mountPath+"\"]\n"; got != want {
+	if got, want := string(out), "paths: [\""+MountPath(userVolumeName)+"\"]\n"; got != want {
 		t.Errorf("render = %q, want %q", got, want)
 	}
 }
@@ -364,11 +364,11 @@ func TestDecodeRejectsMalformedYAML(t *testing.T) {
 func TestInstallStorageWithholdsTheKubeconfigFromItsError(t *testing.T) {
 	broken := []byte("apiVersion: v1\nkind: Config\nclusters: " + marker + strings.Repeat("A", 200) + "\n")
 
-	assertNoSecretParserOutput(t, "kubeconfig", InstallStorage(t.Context(), broken))
+	assertNoSecretParserOutput(t, "kubeconfig", InstallStorage(t.Context(), broken, userVolumeName))
 }
 
 func TestInstallStorageRejectsAnEmptyKubeconfig(t *testing.T) {
-	if err := InstallStorage(t.Context(), nil); err == nil {
+	if err := InstallStorage(t.Context(), nil, userVolumeName); err == nil {
 		t.Error("InstallStorage accepted an empty kubeconfig")
 	}
 }
@@ -400,7 +400,7 @@ func TestInstallStorageRefusesAManifestItCannotUse(t *testing.T) {
 
 			localPathManifest = []byte(tc.manifest)
 
-			if err := InstallStorage(t.Context(), api.kubeconfig); err == nil {
+			if err := InstallStorage(t.Context(), api.kubeconfig, userVolumeName); err == nil {
 				t.Error("InstallStorage reported success on a manifest it could not use\n" +
 					"  reason: it would have installed nothing and said so nowhere")
 			}
@@ -439,7 +439,7 @@ func TestObjectsInReportsWhyAManifestIsUnusable(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := objectsIn([]byte(tc.manifest))
+			_, err := objectsIn([]byte(tc.manifest), userVolumeName)
 			if err == nil {
 				t.Fatal("objectsIn accepted an unusable manifest\n" +
 					"  reason: applying an empty slice makes no request and returns success")
@@ -708,5 +708,90 @@ func TestDecodeRejectsAnObjectWithNoAPIVersion(t *testing.T) {
 	if _, err := decode([]byte("kind: Namespace\nmetadata:\n  name: keeper\n")); err == nil {
 		t.Error("decode accepted a document with no apiVersion\n" +
 			"  reason: it maps to the empty group, and the apply goes to a URL no server serves")
+	}
+}
+
+// declaredVolumePatch is a machine's own user volume, as a config patch: what a
+// node with a TPM-sealed or otherwise hand-described volume carries, and what
+// UpOptions.UserVolume names.
+const declaredVolumePatch = `apiVersion: v1alpha1
+kind: UserVolumeConfig
+name: local
+provisioning:
+  diskSelector:
+    match: system_disk
+  minSize: 1GiB
+  grow: true
+filesystem:
+  type: xfs
+`
+
+// THE DEFECT THIS FIELD EXISTS FOR. A machine whose config patch declares its
+// own user volume got NO StorageClass at all: the provisioner was installed
+// only for a volume tinq created, and rooted at that volume's name. Named by
+// the machine, the provisioner's ONE root is that volume's mount point, and
+// nothing in any object still points at tinq's own.
+func TestTheProvisionerIsRootedAtTheMachinesOwnUserVolume(t *testing.T) {
+	objs, err := manifestObjects("local")
+	if err != nil {
+		t.Fatalf("manifestObjects(local): %v", err)
+	}
+
+	want := constants.UserVolumeMountPoint + "/local"
+	rooted := 0
+
+	for _, o := range objs {
+		b, err := json.Marshal(o.Object)
+		if err != nil {
+			t.Fatalf("marshalling %s/%s: %v", o.GetKind(), o.GetName(), err)
+		}
+
+		for _, stale := range []string{upstreamRootPath, MountPath(userVolumeName)} {
+			if strings.Contains(string(b), stale) {
+				t.Errorf("%s/%s still names %s\n"+
+					"  reason: PVCs would be provisioned where this machine has no volume", o.GetKind(), o.GetName(), stale)
+			}
+		}
+
+		rooted += strings.Count(string(b), want)
+	}
+
+	if rooted != 1 {
+		t.Errorf("the manifest names %s %d times, want exactly 1\n"+
+			"  reason: the provisioner has ONE root (config.json's nodePathMap); its helper pod takes the path from it",
+			want, rooted)
+	}
+}
+
+// The same agreement as TestMountPathIsWhereTalosMountsTheGeneratedUserVolume,
+// for a volume the MACHINE declares: the name in the generated config's
+// UserVolumeConfig, under Talos's own mount point, is where the provisioner is
+// rooted. Read from the generated config, never from a literal.
+func TestMountPathIsWhereTalosMountsTheMachinesOwnUserVolume(t *testing.T) {
+	in := testInput()
+	in.DataDiskSerial = ""
+	in.UserVolume = "local"
+	in.ConfigPatches = []string{declaredVolumePatch}
+
+	cfg, err := configloader.NewFromBytes(mustGenerate(t, in).ControlPlane)
+	if err != nil {
+		t.Fatalf("parsing the generated config: %s", redactErr(err))
+	}
+
+	var volumes []string
+
+	for _, doc := range cfg.Documents() {
+		if v, ok := doc.(*block.UserVolumeConfigV1Alpha1); ok {
+			volumes = append(volumes, v.Name())
+		}
+	}
+
+	if len(volumes) != 1 {
+		t.Fatalf("the generated config has %d user volumes %v, want the machine's one\n"+
+			"  reason: tinq emitting its own beside it is a second volume competing for the same disk", len(volumes), volumes)
+	}
+
+	if got, want := MountPath(in.UserVolume), constants.UserVolumeMountPoint+"/"+volumes[0]; got != want {
+		t.Errorf("the provisioner would be rooted at %q, but Talos mounts the machine's user volume at %q", got, want)
 	}
 }

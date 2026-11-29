@@ -291,6 +291,15 @@ spec:
                         Serial of a SEPARATE disk for PVCs. Absent means no user volume
                         AND no StorageClass unless ephemeralMaxSize is set; the two are
                         alternatives and setting both is refused.
+                    userVolume:
+                      type: string
+                      description: >-
+                        Name of a UserVolumeConfig that this machine's OWN configPatches
+                        declare, for a volume tinq cannot describe (a TPM-sealed one, say).
+                        tinq creates no volume for it and roots the StorageClass at its
+                        mount point. The third alternative to dataDiskSerial and
+                        ephemeralMaxSize: with either, or with no patch declaring a volume
+                        of that name, it is refused.
                     ephemeralMaxSize:
                       type: string
                       description: >-
