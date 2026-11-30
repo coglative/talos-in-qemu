@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 
 	"github.com/coglative/talos-in-qemu/cluster"
@@ -24,7 +25,13 @@ import (
 // decides where to dial. A VM's config is no more regenerable than a node's
 // once it holds a secrets bundle, and giving one substrate a door the other
 // lacks would be an accident of which one hit the problem first.
-func reconfigureMachine(ctx context.Context, d *hvf, path string) error {
+//
+// STDOUT IS THE ANSWER, for a caller that reads it: `unchanged`, or one line
+// per config document that differs (`added Kind/name`, `removed Kind/name`,
+// `changed v1alpha1 machine.kubelet ...`, key paths only, never a value), and
+// then `applied` unless this was a dry run. Everything said to a person goes
+// to the log, on stderr.
+func reconfigureMachine(ctx context.Context, d *hvf, path string, dryRun bool, out io.Writer) error {
 	m, err := readMachine(path)
 	if err != nil {
 		return err
@@ -35,14 +42,22 @@ func reconfigureMachine(ctx context.Context, d *hvf, path string) error {
 		return err
 	}
 
-	log.Printf("regenerating this machine's config from %s and applying it to %s", path, opts.TalosEndpoint)
+	opts.DryRun = dryRun
 
-	if _, err := cluster.Reconfigure(ctx, opts); err != nil {
+	if dryRun {
+		log.Printf("regenerating this machine's config from %s and asking %s to check it; nothing is applied", path, opts.TalosEndpoint)
+	} else {
+		log.Printf("regenerating this machine's config from %s and applying it to %s", path, opts.TalosEndpoint)
+	}
+
+	result, err := cluster.Reconfigure(ctx, opts)
+	if err != nil {
 		// NOT A FAILURE. A manifest that matches the running node is the
 		// desired state, and reporting it as an error would make this verb
 		// unusable from anything that re-runs it.
 		if errors.Is(err, cluster.ErrNothingToApply) {
 			log.Printf("nothing to do: this machine is already running the config its manifest describes")
+			fmt.Fprintln(out, "unchanged") //nolint:errcheck
 
 			return nil
 		}
@@ -50,8 +65,19 @@ func reconfigureMachine(ctx context.Context, d *hvf, path string) error {
 		return err
 	}
 
-	log.Printf("applied. Talos decides per change whether a reboot is needed, so a mirror lands")
-	log.Printf("live and something structural restarts the node; `kubectl get nodes` says which happened")
+	for _, change := range result.Changes {
+		fmt.Fprintln(out, change.String()) //nolint:errcheck
+	}
+
+	if !result.Applied {
+		log.Printf("the node accepts this config. Not applied: this was a dry run")
+
+		return nil
+	}
+
+	log.Printf("applied: the node took the config on trial, answered a new connection, and keeps it.")
+	log.Printf("Talos applies a config without a reboot; what needs one takes effect at the node's next reboot")
+	fmt.Fprintln(out, "applied") //nolint:errcheck
 
 	return nil
 }

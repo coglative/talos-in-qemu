@@ -250,6 +250,8 @@ func newRootCmd() *cobra.Command {
 		},
 	}
 
+	var reconfigureDryRun bool
+
 	reconfigure := &cobra.Command{
 		Use:   "reconfigure <machine.yaml>",
 		Short: "Apply an edited manifest to a machine that is already running",
@@ -262,16 +264,24 @@ func newRootCmd() *cobra.Command {
 			"Refuses anything decided when the disk was PARTITIONED: the install target,\n" +
 			"the EPHEMERAL cap and the user volume's disk. Talos accepts a config saying\n" +
 			"otherwise and does nothing about it, so those still need a wipe.\n\n" +
-			"Talos decides per change whether a reboot is required.",
+			"The config is applied ON TRIAL first: the node must answer a new connection\n" +
+			"under it before it is kept, and restores the previous one by itself if it\n" +
+			"does not. Talos applies a config without a reboot; what needs one takes\n" +
+			"effect at the node's next reboot.\n\n" +
+			"Prints `unchanged`, or one line per config document that differs (names and\n" +
+			"key paths, never a value), then `applied`. With --dry-run the node checks the\n" +
+			"config and nothing is applied.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			d, err := newDriver()
 			if err != nil {
 				return err
 			}
-			return reconfigureMachine(cmd.Context(), d, args[0])
+			return reconfigureMachine(cmd.Context(), d, args[0], reconfigureDryRun, cmd.OutOrStdout())
 		},
 	}
+	reconfigure.Flags().BoolVar(&reconfigureDryRun, "dry-run", false,
+		"say which config documents would change, after the node has checked the config; apply nothing")
 
 	controller := &cobra.Command{
 		Use:   "controller",
