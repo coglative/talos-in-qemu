@@ -797,10 +797,16 @@ func configure(ctx context.Context, hooks *upHooks, opts UpOptions, p *printer, 
 	// "installer: ghcr.io/siderolabs/installer: (pinned to YOUR image)" —
 	// a claim about a tag that is not there.
 	//
-	// The OVERRIDE when there is one: GenerateConfig writes InstallerImage
-	// into the config, and announcing the default beside it described an
-	// image the node was never going to pull.
-	if opts.InstallerImage != "" {
+	// The OVERRIDE when there is one. A patch of machine.install replaces
+	// the generated install block, so the transcript names the patch's image
+	// and not spec.installerImage, which the merge discards. Failing that,
+	// the spec field wins over the default, exactly as before: GenerateConfig
+	// writes it into the config, and announcing the default beside it
+	// described an image the node was never going to pull.
+	patchImage := installerImageFromPatches(opts.ConfigPatches)
+	if patchImage != "" {
+		p.detail("installer: %s (set by the machine's own config patch)", patchImage)
+	} else if opts.InstallerImage != "" {
 		p.detail("installer: %s (spec.installerImage)", opts.InstallerImage)
 	} else {
 		p.detail("installer: ghcr.io/siderolabs/installer:%s (pinned to YOUR image)", opts.TalosVersion)

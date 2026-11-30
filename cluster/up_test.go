@@ -2220,3 +2220,31 @@ func TestStep6NamesTheInstallerOverride(t *testing.T) {
 		t.Errorf("step 6 still names the default installer beside an override:\n%s", redact(out))
 	}
 }
+
+// Step 6 names the installer a config patch installs with, not the spec field
+// the merge discards: a patch of machine.install replaces the generated install
+// block, so announcing spec.installerImage beside it describes an image the
+// node never installs.
+func TestStep6NamesTheConfigPatchInstaller(t *testing.T) {
+	f := newFixture(t)
+	f.opts.ConfigPatches = []string{`
+machine:
+  install:
+    image: registry.lab/talos/installer-secureboot
+    diskSelector:
+      serial: talos-system
+    wipe: true
+`}
+
+	out := f.mustRun(t)
+
+	wants(t, out, "installer: registry.lab/talos/installer-secureboot (set by the machine's own config patch)")
+
+	if strings.Contains(out, "spec.installerImage") {
+		t.Errorf("step 6 credits the spec override beside a config-patch image:\n%s", redact(out))
+	}
+
+	if strings.Contains(out, "ghcr.io/siderolabs/installer") {
+		t.Errorf("step 6 still names the default installer beside a config-patch image:\n%s", redact(out))
+	}
+}

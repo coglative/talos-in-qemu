@@ -328,6 +328,42 @@ func CheckStorage(dataDiskSerial, ephemeralMaxSize, userVolume string, patches [
 		userVolume, found, userVolume)
 }
 
+// installerImageFromPatches returns the installer image a machine's own
+// config patch installs with, or "" when no patch installs one.
+//
+// machine.install is this generator's own subtree, and a patch of it applies
+// LAST, over the generated block: a patch naming an image replaces the
+// generated install block, so the transcript must name the patch's image and
+// not spec.installerImage, which the merge discards. A patch that is not
+// YAML documents, or that does not parse, names none -- machinery refuses it
+// later, and a missing answer here must not turn an unreadable patch into a
+// crash in the printer.
+func installerImageFromPatches(patches []string) string {
+	for _, patch := range patches {
+		decoder := yaml.NewDecoder(strings.NewReader(patch))
+
+		for {
+			var doc struct {
+				Machine struct {
+					Install struct {
+						Image string `yaml:"image"`
+					} `yaml:"install"`
+				} `yaml:"machine"`
+			}
+
+			if decoder.Decode(&doc) != nil {
+				break
+			}
+
+			if doc.Machine.Install.Image != "" {
+				return doc.Machine.Install.Image
+			}
+		}
+	}
+
+	return ""
+}
+
 // declaredUserVolumes lists the UserVolumeConfig names in a machine's config
 // patches, in order. A patch that is not YAML documents (a JSON6902 list)
 // declares none; one that does not parse is machinery's to refuse, later.
