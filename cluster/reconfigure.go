@@ -7,10 +7,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"slices"
 	"strings"
+	"time"
 
 	machineapi "github.com/siderolabs/talos/pkg/machinery/api/machine"
+	"go.yaml.in/yaml/v4"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 // RECONFIGURE IS THE ONLY WRITE PATH TO A MACHINE THAT ALREADY EXISTS.
@@ -52,6 +57,67 @@ type ReconfigureOptions struct {
 	Hostname         string
 	Registries       []RegistryMirror
 	ConfigPatches    []string
+
+	// DryRun stops after the node has VALIDATED the regenerated config: the
+	// result says which documents would change, and nothing is applied or
+	// written. It is how a caller asks a person before the change, not after.
+	DryRun bool
+}
+
+// ReconfigureTryTimeout is how long the node runs a new config ON TRIAL before
+// it restores the old one by itself. ReconfigureAnswerTimeout is how long the
+// node gets, within that, to answer a NEW connection under the new config.
+// The second is well inside the first on purpose: the config is kept only by
+// a call that must itself arrive before the trial ends.
+const (
+	ReconfigureTryTimeout    = 2 * time.Minute
+	ReconfigureAnswerTimeout = 30 * time.Second
+)
+
+// ReconfigureResult is what a reconfigure found and did. It holds NO config:
+// a config is secret, and a caller that reports needs names, not values.
+type ReconfigureResult struct {
+	// Changes lists the config documents the regenerated config adds, removes
+	// or changes, in the order the config holds them.
+	Changes []DocumentChange
+	// Applied is false for a dry run.
+	Applied bool
+}
+
+// DocumentChange names one config document that differs, and for a changed
+// one the key paths that differ. NEVER A VALUE: the v1alpha1 document holds
+// five certificate authorities and the machine token, and a path names a key.
+type DocumentChange struct {
+	// Verb is "added", "removed" or "changed".
+	Verb string
+	// Document is `Kind/name`, `Kind` for a document with no name, or
+	// `v1alpha1` for the machine and cluster document.
+	Document string
+	// Paths are the dotted keys that differ, for a changed document.
+	Paths []string
+}
+
+func (c DocumentChange) String() string {
+	return strings.TrimSpace(c.Verb + " " + c.Document + " " + strings.Join(c.Paths, " "))
+}
+
+// reconfigureNode is the running node, as a reconfigure talks to it. The real
+// one is liveNode; a test hands in its own, because the ORDER of these calls
+// is the safety property and no test can observe it through a network.
+type reconfigureNode struct {
+	// version is the Talos version the node runs.
+	version func(ctx context.Context) (string, error)
+	// validate has the node check the config without applying it.
+	validate func(ctx context.Context, config []byte) error
+	// try applies the config ON TRIAL: the node restores the previous one by
+	// itself after the timeout unless keep is called first.
+	try func(ctx context.Context, config []byte, timeout time.Duration) error
+	// answers reports whether the node answers a NEW connection. New matters:
+	// a firewall rule is checked for a new connection only, so a call on the
+	// connection that carried the try proves nothing.
+	answers func(ctx context.Context) error
+	// keep applies the config for good and cancels the trial.
+	keep func(ctx context.Context, config []byte) error
 }
 
 // Reconfigure regenerates this machine's config from its manifest and applies
@@ -62,10 +128,24 @@ type ReconfigureOptions struct {
 // it is, and the installer pin written into the new config must not silently
 // become a cross-version upgrade.
 //
-// Returns the applied config so callers can report on it. It contains the
-// cluster's certificate authorities and is SECRET.
-func Reconfigure(ctx context.Context, opts ReconfigureOptions) ([]byte, error) {
-	talosconfig, configured, err := ReadTalosconfig(opts.StateDir)
+// IT TRIES BEFORE IT KEEPS. The config is applied on trial, the node must then
+// answer a new connection over the authenticated API, and only after that is
+// the config applied for good. A config that cuts this client off (a host
+// firewall rule, an address) is therefore never kept: the node restores the
+// previous one by itself when the trial ends. Talos 1.14 applies a config
+// without ever rebooting the node, so there is no reboot to wait for; what a
+// change needs a reboot for takes effect at the node's next one.
+func Reconfigure(ctx context.Context, opts ReconfigureOptions) (*ReconfigureResult, error) {
+	talosconfig, _, err := ReadTalosconfig(opts.StateDir)
+	if err != nil {
+		return nil, err
+	}
+
+	return reconfigure(ctx, opts, liveNode(talosconfig, opts.TalosEndpoint))
+}
+
+func reconfigure(ctx context.Context, opts ReconfigureOptions, node reconfigureNode) (*ReconfigureResult, error) {
+	_, configured, err := ReadTalosconfig(opts.StateDir)
 	if err != nil {
 		return nil, err
 	}
@@ -92,9 +172,12 @@ func Reconfigure(ctx context.Context, opts ReconfigureOptions) ([]byte, error) {
 			"for a different one", err)
 	}
 
-	version, err := InstalledNodeVersion(ctx, talosconfig, opts.TalosEndpoint, NodeVersionTimeout)
+	// The FIRST contact with the node, and the only failure a caller may want
+	// to tell apart: a machine that is stopped is not a machine whose config
+	// is wrong, and a run that goes on to start it can compare the next time.
+	version, err := node.version(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrNodeUnreachable, err)
 	}
 
 	in, err := reconfigureInput(opts, version, secretsBundle)
@@ -116,11 +199,40 @@ func Reconfigure(ctx context.Context, opts ReconfigureOptions) ([]byte, error) {
 		return nil, err
 	}
 
-	// BEFORE the apply, not after. An apply is not free — AUTO mode may decide
-	// an identical config still warrants restarting a service — and a verb that
-	// reboots a healthy node for a no-op change is one nobody runs twice.
+	// BEFORE the apply, not after. An apply is not free, and a verb that
+	// touches a healthy node for a no-op change is one nobody runs twice.
 	if unchanged(current, generated.ControlPlane) {
 		return nil, errNothingToApply
+	}
+
+	result := &ReconfigureResult{Changes: documentChanges(current, generated.ControlPlane)}
+
+	// The node's own verdict on the config, before anything changes on it.
+	if err := node.validate(ctx, generated.ControlPlane); err != nil {
+		return nil, err
+	}
+
+	if opts.DryRun {
+		return result, nil
+	}
+
+	if err := node.try(ctx, generated.ControlPlane, ReconfigureTryTimeout); err != nil {
+		return nil, err
+	}
+
+	if err := node.answers(ctx); err != nil {
+		return nil, fmt.Errorf("the node stopped answering new connections on the authenticated API under "+
+			"the new config, so it was NOT kept: %w\n\n"+
+			"  the config is on trial: the node restores the previous one by itself within %s of\n"+
+			"  the try, and answers again then. Nothing was written to the state dir.\n\n"+
+			"  the changed documents: %s",
+			err, ReconfigureTryTimeout, joinChanges(result.Changes))
+	}
+
+	if err := node.keep(ctx, generated.ControlPlane); err != nil {
+		return nil, fmt.Errorf("the node took the config on trial and answered, but keeping it failed: %w\n\n"+
+			"  the node restores the previous config by itself within %s of the try. Run this again",
+			err, ReconfigureTryTimeout)
 	}
 
 	// APPLIED BEFORE IT IS WRITTEN, which is the opposite order from Up's.
@@ -129,10 +241,7 @@ func Reconfigure(ctx context.Context, opts ReconfigureOptions) ([]byte, error) {
 	// and the file on disk is the record of what it is running: overwriting it
 	// with a config the node rejected would make the state dir lie about a live
 	// machine.
-	if err := applyToRunningNode(ctx, talosconfig, opts.TalosEndpoint, generated.ControlPlane); err != nil {
-		return nil, err
-	}
-
+	//
 	// controlplane.yaml ONLY. talosconfig and secrets.yaml are deliberately not
 	// rewritten: the bundle is unchanged by construction, and the talosconfig
 	// carries a freshly minted client certificate that is valid but pointless
@@ -144,7 +253,115 @@ func Reconfigure(ctx context.Context, opts ReconfigureOptions) ([]byte, error) {
 		return nil, err
 	}
 
-	return generated.ControlPlane, nil
+	result.Applied = true
+
+	return result, nil
+}
+
+func joinChanges(changes []DocumentChange) string {
+	names := make([]string, len(changes))
+	for i, c := range changes {
+		names[i] = c.String()
+	}
+
+	return strings.Join(names, "; ")
+}
+
+// documentChanges lists the documents that differ between two rendered
+// configs. A document is known by its kind and name; the one with no kind is
+// the v1alpha1 machine and cluster document.
+func documentChanges(current, next []byte) []DocumentChange {
+	was, wasOrder := documentsByID(current)
+	now, nowOrder := documentsByID(next)
+
+	var changes []DocumentChange
+
+	for _, id := range nowOrder {
+		old, had := was[id]
+
+		switch {
+		case !had:
+			changes = append(changes, DocumentChange{Verb: "added", Document: id})
+		case !reflect.DeepEqual(old, now[id]):
+			changes = append(changes, DocumentChange{Verb: "changed", Document: id, Paths: changedPaths("", old, now[id])})
+		}
+	}
+
+	for _, id := range wasOrder {
+		if _, has := now[id]; !has {
+			changes = append(changes, DocumentChange{Verb: "removed", Document: id})
+		}
+	}
+
+	return changes
+}
+
+func documentsByID(config []byte) (map[string]any, []string) {
+	docs := map[string]any{}
+
+	var order []string
+
+	for _, doc := range splitDocs(config) {
+		var value map[string]any
+
+		// A document that does not parse is still a document that can differ:
+		// it is compared as text under a name that says so.
+		if err := yaml.Unmarshal([]byte(doc), &value); err != nil || value == nil {
+			id := fmt.Sprintf("unparsed document %d", len(order)+1)
+			docs[id] = doc
+			order = append(order, id)
+
+			continue
+		}
+
+		id := "v1alpha1"
+		if kind, _ := value["kind"].(string); kind != "" {
+			id = kind
+			if name, _ := value["name"].(string); name != "" {
+				id += "/" + name
+			}
+		}
+
+		docs[id] = value
+		order = append(order, id)
+	}
+
+	return docs, order
+}
+
+// changedPaths lists the dotted keys under which two decoded documents differ.
+// A list is one value: its path is named, never an index, because an inserted
+// element would otherwise name every element after it.
+func changedPaths(prefix string, was, now any) []string {
+	wasMap, wasIsMap := was.(map[string]any)
+	nowMap, nowIsMap := now.(map[string]any)
+
+	if !wasIsMap || !nowIsMap {
+		if reflect.DeepEqual(was, now) {
+			return nil
+		}
+
+		return []string{strings.TrimPrefix(prefix, ".")}
+	}
+
+	keys := map[string]struct{}{}
+	for k := range wasMap {
+		keys[k] = struct{}{}
+	}
+
+	for k := range nowMap {
+		keys[k] = struct{}{}
+	}
+
+	var paths []string
+
+	for k := range keys {
+		paths = append(paths, changedPaths(prefix+"."+k, wasMap[k], nowMap[k])...)
+	}
+
+	slices.Sort(paths)
+
+	return paths
 }
 
 // reconfigureInput is the ConfigInput a reconfigure regenerates from. It must
@@ -187,31 +404,59 @@ func reconfigureInput(opts ReconfigureOptions, version string, secretsBundle []b
 	}, nil
 }
 
-// applyToRunningNode applies a config over the AUTHENTICATED API.
+// liveNode is the running node over the AUTHENTICATED API.
 //
-// Mode AUTO, not REBOOT: Talos decides whether what changed needs one, so a
-// registry mirror lands without an outage and something structural still gets
-// the reboot it requires. REBOOT here would restart the node for every edit,
-// and NO_REBOOT would silently drop changes that cannot apply live.
+// Every call opens its OWN client. For `answers` that is the point (see
+// reconfigureNode); for the rest it keeps a slow call from holding a
+// connection the next one would otherwise reuse.
 //
 // The config is SECRET (five certificate authorities and the machine token) and
 // is never logged; the node's own error is about fields and is wrapped normally.
-func applyToRunningNode(ctx context.Context, talosconfig []byte, endpoint string, config []byte) error {
-	c, err := AuthenticatedClient(ctx, talosconfig, endpoint)
-	if err != nil {
-		return err
+// So is its dry-run answer, which is a text diff of the whole config and can
+// show a secret beside a changed line: it is read for its error and discarded.
+func liveNode(talosconfig []byte, endpoint string) reconfigureNode {
+	apply := func(ctx context.Context, request *machineapi.ApplyConfigurationRequest, what string) error {
+		c, err := AuthenticatedClient(ctx, talosconfig, endpoint)
+		if err != nil {
+			return err
+		}
+
+		defer c.Close() //nolint:errcheck
+
+		if _, err := c.ApplyConfiguration(ctx, request); err != nil {
+			return fmt.Errorf("%s: %w", what, err)
+		}
+
+		return nil
 	}
 
-	defer c.Close() //nolint:errcheck
+	return reconfigureNode{
+		version: func(ctx context.Context) (string, error) {
+			return InstalledNodeVersion(ctx, talosconfig, endpoint, NodeVersionTimeout)
+		},
+		validate: func(ctx context.Context, config []byte) error {
+			return apply(ctx, &machineapi.ApplyConfigurationRequest{
+				Data: config, Mode: machineapi.ApplyConfigurationRequest_AUTO, DryRun: true,
+			}, "the node refused the regenerated machine config")
+		},
+		try: func(ctx context.Context, config []byte, timeout time.Duration) error {
+			return apply(ctx, &machineapi.ApplyConfigurationRequest{
+				Data: config, Mode: machineapi.ApplyConfigurationRequest_TRY, TryModeTimeout: durationpb.New(timeout),
+			}, "applying the machine config on trial")
+		},
+		answers: func(ctx context.Context) error {
+			_, err := InstalledNodeVersion(ctx, talosconfig, endpoint, ReconfigureAnswerTimeout)
 
-	if _, err := c.ApplyConfiguration(ctx, &machineapi.ApplyConfigurationRequest{
-		Data: config,
-		Mode: machineapi.ApplyConfigurationRequest_AUTO,
-	}); err != nil {
-		return fmt.Errorf("applying the machine config: %w", err)
+			return err
+		},
+		// Mode AUTO, which Talos 1.14 resolves to NO_REBOOT: the config is
+		// stored and takes effect live, and the node is never restarted.
+		keep: func(ctx context.Context, config []byte) error {
+			return apply(ctx, &machineapi.ApplyConfigurationRequest{
+				Data: config, Mode: machineapi.ApplyConfigurationRequest_AUTO,
+			}, "applying the machine config")
+		},
 	}
-
-	return nil
 }
 
 // installDiskSelector matches the install block's disk selector — the whole
@@ -322,13 +567,17 @@ func indentOrNone(m []string) string {
 // unchanged reports whether two rendered configs are the same document.
 //
 // Exported nowhere and used by the CLI only to say "nothing to do" rather than
-// applying a config identical to the running one — an apply is not free, and
-// AUTO mode may decide an identical config still warrants a restart.
+// applying a config identical to the stored one: an apply is not free, and a
+// verb that touches a healthy node for a no-op is one nobody runs twice.
 func unchanged(current, next []byte) bool {
 	return bytes.Equal(current, next)
 }
 
 var errNothingToApply = errors.New("the regenerated config is identical to the one this machine is running")
+
+// ErrNodeUnreachable reports a machine that has a talosconfig and did not
+// answer it. Nothing was compared and nothing was changed.
+var ErrNodeUnreachable = errors.New("the installed node does not answer its talosconfig")
 
 // InstalledEndpoint is installedEndpoint, exported for cmd/tinq.
 //
