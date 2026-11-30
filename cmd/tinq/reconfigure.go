@@ -26,7 +26,8 @@ import (
 // once it holds a secrets bundle, and giving one substrate a door the other
 // lacks would be an accident of which one hit the problem first.
 //
-// STDOUT IS THE ANSWER, for a caller that reads it: `unchanged`, or one line
+// STDOUT IS THE ANSWER, for a caller that reads it: `unchanged`; for a dry run
+// against a node that does not answer, `unreachable`; or one line
 // per config document that differs (`added Kind/name`, `removed Kind/name`,
 // `changed v1alpha1 machine.kubelet ...`, key paths only, never a value), and
 // then `applied` unless this was a dry run. Everything said to a person goes
@@ -58,6 +59,16 @@ func reconfigureMachine(ctx context.Context, d *hvf, path string, dryRun bool, o
 		if errors.Is(err, cluster.ErrNothingToApply) {
 			log.Printf("nothing to do: this machine is already running the config its manifest describes")
 			fmt.Fprintln(out, "unchanged") //nolint:errcheck
+
+			return nil
+		}
+
+		// A dry run ANSWERS; it does not fail because the machine is stopped.
+		// The caller asked what would change, and "nothing can be compared
+		// now" is an answer. A real apply to a node that is not there fails.
+		if dryRun && errors.Is(err, cluster.ErrNodeUnreachable) {
+			log.Printf("not compared: %v", err)
+			fmt.Fprintln(out, "unreachable") //nolint:errcheck
 
 			return nil
 		}

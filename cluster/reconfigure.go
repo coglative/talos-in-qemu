@@ -172,9 +172,12 @@ func reconfigure(ctx context.Context, opts ReconfigureOptions, node reconfigureN
 			"for a different one", err)
 	}
 
+	// The FIRST contact with the node, and the only failure a caller may want
+	// to tell apart: a machine that is stopped is not a machine whose config
+	// is wrong, and a run that goes on to start it can compare the next time.
 	version, err := node.version(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrNodeUnreachable, err)
 	}
 
 	in, err := reconfigureInput(opts, version, secretsBundle)
@@ -571,6 +574,10 @@ func unchanged(current, next []byte) bool {
 }
 
 var errNothingToApply = errors.New("the regenerated config is identical to the one this machine is running")
+
+// ErrNodeUnreachable reports a machine that has a talosconfig and did not
+// answer it. Nothing was compared and nothing was changed.
+var ErrNodeUnreachable = errors.New("the installed node does not answer its talosconfig")
 
 // InstalledEndpoint is installedEndpoint, exported for cmd/tinq.
 //

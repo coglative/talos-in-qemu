@@ -270,7 +270,7 @@ func newRootCmd() *cobra.Command {
 			"effect at the node's next reboot.\n\n" +
 			"Prints `unchanged`, or one line per config document that differs (names and\n" +
 			"key paths, never a value), then `applied`. With --dry-run the node checks the\n" +
-			"config and nothing is applied.",
+			"config and nothing is applied; a node that does not answer is `unreachable`.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			d, err := newDriver()

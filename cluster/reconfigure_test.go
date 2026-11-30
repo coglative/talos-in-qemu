@@ -380,6 +380,31 @@ func TestReconfigureKeepsNothingWhenTheNodeStopsAnswering(t *testing.T) {
 	}
 }
 
+// A machine that is stopped is told apart from every other failure: the caller
+// of a dry run goes on to start it, and compares the next time.
+func TestReconfigureNamesANodeThatDoesNotAnswer(t *testing.T) {
+	dir, was := installedMachine(t)
+
+	opts := reconfigureOpts(dir)
+	opts.ConfigPatches = []string{firewallRulePatch}
+
+	rec := &recordedNode{failAt: "version"}
+
+	if _, err := reconfigure(t.Context(), opts, rec.node()); !errors.Is(err, ErrNodeUnreachable) {
+		t.Fatalf("a node that does not answer its version is not reported as unreachable: %v", err)
+	}
+
+	if !slices.Equal(rec.calls, []string{"version"}) || !bytes.Equal(storedConfig(t, dir), was) {
+		t.Errorf("an unreachable node was asked %v, or the state dir changed", rec.calls)
+	}
+
+	// Every later failure is NOT that one: the node answered, and refused.
+	rec = &recordedNode{failAt: "validate"}
+	if _, err := reconfigure(t.Context(), opts, rec.node()); err == nil || errors.Is(err, ErrNodeUnreachable) {
+		t.Errorf("a node that refused the config was reported as unreachable: %v", err)
+	}
+}
+
 // A dry run is how a caller asks a person BEFORE the change: the node checks
 // the config, the documents that differ are named, and nothing is applied.
 func TestReconfigureDryRunNamesTheChangesAndAppliesNothing(t *testing.T) {
